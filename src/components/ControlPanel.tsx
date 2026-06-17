@@ -6,8 +6,13 @@ import {
   Eye,
   Zap,
   Info,
+  Puzzle,
+  Move3D,
+  Trash2,
 } from 'lucide-react';
 import { useWorkspace } from '@/store/useWorkspace';
+import { HoleDetector, PatchGenerator } from '@/utils/PatchGenerator';
+import * as THREE from 'three';
 
 export default function ControlPanel() {
   const params = useWorkspace((s) => s.snapParams);
@@ -15,8 +20,54 @@ export default function ControlPanel() {
   const history = useWorkspace((s) => s.snapHistory);
   const snapInfo = useWorkspace((s) => s.currentSnapInfo);
   const fragments = useWorkspace((s) => s.fragments);
+  const patches = useWorkspace((s) => s.patches);
+  const patchEditMode = useWorkspace((s) => s.patchEditMode);
+  const setPatchEditMode = useWorkspace((s) => s.setPatchEditMode);
+  const patchBulge = useWorkspace((s) => s.patchBulge);
+  const setPatchBulge = useWorkspace((s) => s.setPatchBulge);
+  const patchSubdivisions = useWorkspace((s) => s.patchSubdivisions);
+  const setPatchSubdivisions = useWorkspace((s) => s.setPatchSubdivisions);
+  const addPatch = useWorkspace((s) => s.addPatch);
+  const removePatch = useWorkspace((s) => s.removePatch);
+  const selectedFragmentId = useWorkspace((s) => s.selectedFragmentId);
 
   const snappedCount = new Set(history.flatMap((h) => [h.sourceId, h.targetId])).size;
+
+  const handleDetectAndFill = () => {
+    const targetId = selectedFragmentId;
+    if (!targetId) return;
+    const frag = fragments.get(targetId);
+    if (!frag || !frag.mesh || !frag.isLoaded) return;
+
+    const meshChild = frag.mesh.children[0] as THREE.Mesh | undefined;
+    if (!meshChild || !meshChild.geometry) return;
+
+    const rings = HoleDetector.detectBoundaryRings(meshChild.geometry, frag.mesh);
+
+    if (rings.length === 0) return;
+
+    const ring = rings[0];
+    const patchData = PatchGenerator.generatePatch(ring, patchBulge, patchSubdivisions);
+
+    const patchId = `patch-${targetId}-${Date.now()}`;
+    addPatch(patchId, {
+      id: patchId,
+      data: patchData,
+      sourceFragmentId: targetId,
+      bulge: patchBulge,
+      subdivisions: patchSubdivisions,
+      editMode: true,
+      visible: true,
+    });
+    setPatchEditMode(true);
+  };
+
+  const handleDeletePatch = (patchId: string) => {
+    removePatch(patchId);
+    if (patches.size <= 1) {
+      setPatchEditMode(false);
+    }
+  };
 
   return (
     <aside className="w-[280px] h-full flex flex-col z-20 relative"
@@ -159,6 +210,118 @@ export default function ControlPanel() {
             </div>
           </div>
         )}
+
+        <div className="mt-2 pt-4 border-t border-slate-700/50">
+          <div className="flex items-center gap-2 mb-4">
+            <div className="w-7 h-7 rounded-md bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shadow-lg">
+              <Puzzle size={14} className="text-white" strokeWidth={2.5} />
+            </div>
+            <div>
+              <h3 className="font-cinzel text-[13px] tracking-[0.15em] text-slate-300 font-semibold uppercase">
+                智能填补
+              </h3>
+              <p className="text-[10px] font-mono text-slate-500 tracking-wide">
+                Intelligent Hole Patching
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <button
+              onClick={handleDetectAndFill}
+              disabled={!selectedFragmentId}
+              className="w-full flex items-center justify-center gap-2 h-10 rounded-lg text-[13px] font-semibold transition-all duration-200
+                bg-gradient-to-r from-amber-600 to-orange-600 text-white shadow-lg
+                hover:from-amber-500 hover:to-orange-500 hover:shadow-xl hover:-translate-y-0.5
+                disabled:opacity-40 disabled:cursor-not-allowed disabled:translate-y-0 disabled:shadow-none
+                active:translate-y-0"
+            >
+              <Puzzle size={16} />
+              <span>检测孔洞并填补</span>
+            </button>
+
+            {!selectedFragmentId && (
+              <p className="text-[10px] text-amber-400/80 font-mono text-center leading-relaxed">
+                请先选中一块碎片以检测其破损边缘
+              </p>
+            )}
+
+            <SliderCard
+              icon={<Move3D size={14} />}
+              label="填补鼓起度"
+              value={patchBulge}
+              min={0.1}
+              max={3.0}
+              step={0.1}
+              unit=""
+              format={(v) => v.toFixed(1)}
+              hint="控制填补网格的鼓起程度"
+              onChange={setPatchBulge}
+            />
+
+            <SliderCard
+              icon={<Gauge size={14} />}
+              label="细分精度"
+              value={patchSubdivisions}
+              min={4}
+              max={24}
+              step={1}
+              unit=" 层"
+              format={(v) => `${v.toFixed(0)}`}
+              hint="层数越多填补越平滑，计算量也越大"
+              onChange={setPatchSubdivisions}
+            />
+
+            <ToggleCard
+              icon={<Move3D size={14} />}
+              label="控制点编辑模式"
+              hint="拖拽控制点微调填补形状"
+              checked={patchEditMode}
+              onChange={setPatchEditMode}
+            />
+          </div>
+
+          {patches.size > 0 && (
+            <div className="mt-4 rounded-lg p-3 border border-amber-700/30 bg-amber-900/10">
+              <div className="flex items-center gap-2 mb-2">
+                <Info size={12} className="text-amber-400" />
+                <p className="text-[10.5px] font-cinzel tracking-wider uppercase text-amber-300/80">
+                  填补列表
+                </p>
+              </div>
+              <div className="space-y-1.5">
+                {Array.from(patches.entries()).map(([id, patch]) => (
+                  <div key={id} className="flex items-center justify-between py-1.5 px-2 rounded bg-slate-800/60 border border-slate-700/40">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[11px] font-medium text-amber-200 truncate">
+                        {fragments.get(patch.sourceFragmentId)?.meta.name ?? patch.sourceFragmentId}
+                      </p>
+                      <p className="text-[9px] font-mono text-slate-500">
+                        鼓起 {patch.bulge.toFixed(1)} · {patch.subdivisions} 层 · {patch.data.controlPoints.length} 控制点
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => handleDeletePatch(id)}
+                      className="p-1.5 rounded hover:bg-red-900/40 text-slate-500 hover:text-red-400 transition-colors"
+                      title="删除填补"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {patchEditMode && (
+            <div className="mt-3 px-3 py-2 rounded-lg bg-emerald-900/20 border border-emerald-700/30">
+              <p className="text-[10px] font-mono text-emerald-300/80 leading-relaxed">
+                🟢 控制点编辑模式已激活<br />
+                拖拽绿色球体微调填补形状
+              </p>
+            </div>
+          )}
+        </div>
       </div>
     </aside>
   );

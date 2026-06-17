@@ -8,6 +8,7 @@ import { MagneticSnapEngine } from '@/utils/MagneticSnapEngine';
 import { snapWorkerManager } from '@/utils/SnapWorkerManager';
 import type { SnapResult } from '../../shared/types';
 import type { WorkerSnapResponse } from '@/utils/SnapWorker';
+import PatchSystem from '@/components/PatchSystem';
 
 const SNAP_ENGINE = new MagneticSnapEngine();
 
@@ -157,6 +158,7 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
   const addSnapResult = useWorkspace((s) => s.addSnapResult);
   const setCurrentSnapInfo = useWorkspace((s) => s.setCurrentSnapInfo);
   const setFps = useWorkspace((s) => s.setFps);
+  const patchEditMode = useWorkspace((s) => s.patchEditMode);
   const { camera, scene, gl } = useThree();
 
   const raycaster = useMemo(() => new THREE.Raycaster(), []);
@@ -488,6 +490,8 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
         ))}
 
       <SnapRipple point={rippleData.point} alive={rippleData.alive} />
+
+      <PatchSystem editMode={patchEditMode} />
 
       <Effects>
         <EffectComposer multisampling={0} enableNormalPass={false}>

@@ -7,6 +7,7 @@ import {
   FileDown,
   PlayCircle,
   Loader2,
+  Puzzle,
 } from 'lucide-react';
 import { useWorkspace } from '@/store/useWorkspace';
 
@@ -20,6 +21,9 @@ export default function TopToolbar({ onLoadAll, loading }: TopToolbarProps) {
   const resetAll = useWorkspace((s) => s.resetAllPositions);
   const selectedId = useWorkspace((s) => s.selectedFragmentId);
   const history = useWorkspace((s) => s.snapHistory);
+  const patches = useWorkspace((s) => s.patches);
+  const patchEditMode = useWorkspace((s) => s.patchEditMode);
+  const setPatchEditMode = useWorkspace((s) => s.setPatchEditMode);
 
   const loadedCount = Array.from(fragments.values()).filter((f) => f.isLoaded).length;
   const totalCount = fragments.size;
@@ -107,6 +111,21 @@ export default function TopToolbar({ onLoadAll, loading }: TopToolbarProps) {
           onClick={exportReport}
           disabled={history.length === 0}
         />
+
+        <div className="w-px h-6 bg-slate-700 mx-1" />
+
+        <ToolbarButton
+          icon={<Puzzle size={15} />}
+          label={patchEditMode ? '退出填补' : '智能填补'}
+          onClick={() => setPatchEditMode(!patchEditMode)}
+          highlight={patchEditMode}
+        />
+
+        {patches.size > 0 && (
+          <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-[10px] font-mono text-amber-300">
+            {patches.size} 填补
+          </span>
+        )}
       </div>
     </header>
   );
@@ -117,23 +136,26 @@ function ToolbarButton({
   label,
   onClick,
   disabled,
+  highlight,
 }: {
   icon: React.ReactNode;
   label: string;
   onClick: () => void;
   disabled?: boolean;
+  highlight?: boolean;
 }) {
   return (
     <button
       onClick={onClick}
       disabled={disabled}
-      className="group flex items-center gap-1.5 h-9 px-3 rounded-md text-[12.5px] font-medium transition-all duration-200
-        bg-slate-800/60 text-slate-300 border border-slate-700/50
-        hover:bg-slate-700/70 hover:text-bronzeLight hover:border-archaeo-bronze/40
-        hover:shadow-bronze-glow
+      className={`group flex items-center gap-1.5 h-9 px-3 rounded-md text-[12.5px] font-medium transition-all duration-200
+        ${highlight
+          ? 'bg-amber-700/60 text-amber-200 border border-amber-500/50 shadow-bronze-glow'
+          : 'bg-slate-800/60 text-slate-300 border border-slate-700/50 hover:bg-slate-700/70 hover:text-bronzeLight hover:border-archaeo-bronze/40 hover:shadow-bronze-glow'}
         disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:shadow-none
         disabled:hover:bg-slate-800/60 disabled:hover:text-slate-300 disabled:hover:border-slate-700/50
-        active:translate-y-0.5"
+        active:translate-y-0.5`
+      }
     >
       <span className="transition-transform group-hover:scale-110">{icon}</span>
       <span>{label}</span>

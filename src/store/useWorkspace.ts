@@ -1,6 +1,7 @@
 import { create } from 'zustand';
+import * as THREE from 'three';
 import type { FragmentMeta, FragmentSnapParams, SnapResult } from '../../shared/types';
-import type * as THREE from 'three';
+import type { PatchData } from '@/utils/PatchGenerator';
 
 export interface FragmentState {
   meta: FragmentMeta;
@@ -12,6 +13,16 @@ export interface FragmentState {
   snappedWithId: string | null;
   loadProgress: number;
   error?: string;
+}
+
+export interface PatchState {
+  id: string;
+  data: PatchData;
+  sourceFragmentId: string;
+  bulge: number;
+  subdivisions: number;
+  editMode: boolean;
+  visible: boolean;
 }
 
 interface WorkspaceState {
@@ -26,6 +37,10 @@ interface WorkspaceState {
   fps: number;
   currentSnapInfo: { sourceId: string; targetId: string; minDistance: number } | null;
   hoveredFragmentId: string | null;
+  patches: Map<string, PatchState>;
+  patchEditMode: boolean;
+  patchBulge: number;
+  patchSubdivisions: number;
 }
 
 interface WorkspaceActions {
@@ -45,6 +60,15 @@ interface WorkspaceActions {
   setHoveredFragmentId: (id: string | null) => void;
   resetAllPositions: () => void;
   getAllFragmentIds: () => string[];
+  addPatch: (id: string, patch: PatchState) => void;
+  removePatch: (id: string) => void;
+  updatePatchControlPoint: (patchId: string, cpIndex: number, position: [number, number, number]) => void;
+  setPatchEditMode: (mode: boolean) => void;
+  setPatchBulge: (bulge: number) => void;
+  setPatchSubdivisions: (subs: number) => void;
+  updatePatchData: (patchId: string, data: PatchData) => void;
+  togglePatchVisibility: (patchId: string) => void;
+  clearPatches: () => void;
 }
 
 export const useWorkspace = create<WorkspaceState & WorkspaceActions>((set, get) => ({
@@ -65,6 +89,10 @@ export const useWorkspace = create<WorkspaceState & WorkspaceActions>((set, get)
   fps: 0,
   currentSnapInfo: null,
   hoveredFragmentId: null,
+  patches: new Map(),
+  patchEditMode: false,
+  patchBulge: 1.0,
+  patchSubdivisions: 12,
 
   initializeFragments: (metas) => {
     const map = new Map<string, FragmentState>();
@@ -198,4 +226,67 @@ export const useWorkspace = create<WorkspaceState & WorkspaceActions>((set, get)
   getAllFragmentIds: () => {
     return Array.from(get().fragments.keys());
   },
+
+  addPatch: (id, patch) => {
+    set((state) => {
+      const next = new Map(state.patches);
+      next.set(id, patch);
+      return { patches: next };
+    });
+  },
+
+  removePatch: (id) => {
+    set((state) => {
+      const next = new Map(state.patches);
+      next.delete(id);
+      return { patches: next };
+    });
+  },
+
+  updatePatchControlPoint: (patchId, cpIndex, position) => {
+    set((state) => {
+      const next = new Map(state.patches);
+      const patch = next.get(patchId);
+      if (patch && cpIndex < patch.data.controlPoints.length) {
+        const newCPs = [...patch.data.controlPoints];
+        newCPs[cpIndex] = {
+          ...newCPs[cpIndex],
+          worldPosition: new THREE.Vector3(...position),
+        };
+        next.set(patchId, {
+          ...patch,
+          data: { ...patch.data, controlPoints: newCPs },
+        });
+      }
+      return { patches: next };
+    });
+  },
+
+  setPatchEditMode: (mode) => set({ patchEditMode: mode }),
+  setPatchBulge: (bulge) => set({ patchBulge: bulge }),
+  setPatchSubdivisions: (subs) => set({ patchSubdivisions: subs }),
+
+  updatePatchData: (patchId, data) => {
+    set((state) => {
+      const next = new Map(state.patches);
+      const patch = next.get(patchId);
+      if (patch) {
+        next.set(patchId, { ...patch, data });
+      }
+      return { patches: next };
+    });
+  },
+
+  togglePatchVisibility: (patchId) => {
+    set((state) => {
+      const next = new Map(state.patches);
+      const patch = next.get(patchId);
+      if (patch) {
+        next.set(patchId, { ...patch, visible: !patch.visible });
+      }
+      return { patches: next };
+    });
+  },
+
+  clearPatches: () => set({ patches: new Map() }),
 }));
