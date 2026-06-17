@@ -1,13 +1,17 @@
-import { useRef, useMemo, useEffect, useState } from 'react';
+import { useRef, useMemo, useEffect, useState, useCallback } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls, Grid, PerspectiveCamera, Environment, Effects } from '@react-three/drei';
 import { EffectComposer, Bloom, SMAA } from '@react-three/postprocessing';
 import * as THREE from 'three';
 import { useWorkspace, type FragmentState } from '@/store/useWorkspace';
 import { MagneticSnapEngine } from '@/utils/MagneticSnapEngine';
+import { snapWorkerManager } from '@/utils/SnapWorkerManager';
 import type { SnapResult } from '../../shared/types';
+import type { WorkerSnapResponse } from '@/utils/SnapWorker';
 
 const SNAP_ENGINE = new MagneticSnapEngine();
+
+const LOD_SAMPLE_COUNTS = { idle: 16, dragging: 32, approaching: 60 } as const;
 
 interface FragmentMeshProps {
   fragState: FragmentState;
@@ -24,16 +28,23 @@ function FragmentMesh({ fragState, onReady }: FragmentMeshProps) {
   const initialRot = useMemo(() => new THREE.Euler(...fragState.meta.rotation), [fragState.meta.id]);
   const highlightColor = useMemo(() => new THREE.Color('#B8860B'), []);
   const hoverColor = useMemo(() => new THREE.Color('#D4AF37'), []);
-  const origMaterial = useRef<THREE.MeshStandardMaterial | null>(null);
 
   useFrame((_, delta) => {
     if (!groupRef.current) return;
     const group = groupRef.current;
-    group.updateMatrixWorld(true);
-    SNAP_ENGINE.updateWorldEdges(fragState.meta.id, group);
 
     const isSelected = selectedFragmentId === fragState.meta.id;
     const isHovered = hoveredFragmentId === fragState.meta.id && !isSelected;
+
+    if (isSelected) {
+      SNAP_ENGINE.markDirty(fragState.meta.id);
+      SNAP_ENGINE.setLOD(fragState.meta.id, 'approaching');
+    } else if (isHovered) {
+      SNAP_ENGINE.setLOD(fragState.meta.id, 'dragging');
+    } else {
+      SNAP_ENGINE.setLOD(fragState.meta.id, 'idle');
+    }
+
     const mesh = meshRef.current;
     const edges = edgesRef.current;
     if (mesh) {
@@ -67,9 +78,6 @@ function FragmentMesh({ fragState, onReady }: FragmentMeshProps) {
       SNAP_ENGINE.registerFragmentEdges(fragState.meta.id, geom, edges);
       setReady(true);
       requestAnimationFrame(() => onReady(fragState.meta.id, groupRef.current!, geom, edges));
-    }
-    if (meshRef.current && !origMaterial.current) {
-      origMaterial.current = (meshRef.current.material as THREE.MeshStandardMaterial).clone();
     }
   }, [fragState.meta.id, ready, onReady]);
 
@@ -135,21 +143,6 @@ function SnapRipple({ point, alive }: SnapRippleProps) {
   );
 }
 
-interface SceneContextValue {
-  snapEngine: MagneticSnapEngine;
-  triggerSnapAnimation: (
-    sourceId: string,
-    targetId: string,
-    transform: { translation: THREE.Vector3; rotation: THREE.Quaternion },
-    contactPoint: THREE.Vector3
-  ) => void;
-  getMeshById: (id: string) => THREE.Group | undefined;
-}
-
-export const SceneContext = {
-  current: null as SceneContextValue | null,
-};
-
 interface SceneContentProps {
   onMeshReady: (id: string, mesh: THREE.Group, geom: THREE.BufferGeometry, edges: number[]) => void;
   onSnap: (result: SnapResult, contact: THREE.Vector3) => void;
@@ -180,12 +173,19 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
     time: 0,
   });
 
-  const handleMeshReady: SceneContentProps['onMeshReady'] = (id, mesh, _geom, _edges) => {
-    meshRegistry.current.set(id, mesh);
-    onMeshReady(id, mesh, _geom, _edges);
-  };
+  const lastSnapCheckTime = useRef(0);
+  const snapCheckInterval = 80;
+  const workerBusy = useRef(false);
+  const lastWorkerResult = useRef<WorkerSnapResponse | null>(null);
+  const pendingSnapSourceId = useRef<string | null>(null);
 
-  const getFragmentMeshes = () => {
+  const handleMeshReady: SceneContentProps['onMeshReady'] = useCallback((id, mesh, _geom, _edges) => {
+    meshRegistry.current.set(id, mesh);
+    SNAP_ENGINE.markDirty(id);
+    onMeshReady(id, mesh, _geom, _edges);
+  }, [onMeshReady]);
+
+  const getFragmentMeshes = useCallback(() => {
     const meshes: THREE.Mesh[] = [];
     scene.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh && (obj as THREE.Mesh).userData?.fragmentId) {
@@ -193,9 +193,9 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
       }
     });
     return meshes;
-  };
+  }, [scene]);
 
-  const triggerSnapAnimation = (
+  const triggerSnapAnimation = useCallback((
     sourceId: string,
     _targetId: string,
     transform: { translation: THREE.Vector3; rotation: THREE.Quaternion },
@@ -208,15 +208,66 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
     snapAnimState.current = { id: sourceId, targetPos, targetQuat, progress: 0 };
     setRippleData({ point: contactPoint.clone(), alive: true, time: performance.now() });
     setTimeout(() => setRippleData((d) => ({ ...d, alive: false })), 900);
-  };
+  }, []);
 
   useEffect(() => {
-    SceneContext.current = {
-      snapEngine: SNAP_ENGINE,
-      triggerSnapAnimation,
-      getMeshById: (id) => meshRegistry.current.get(id),
-    };
+    snapWorkerManager.init();
+    return () => snapWorkerManager.destroy();
   }, []);
+
+  const processWorkerResult = useCallback((response: WorkerSnapResponse) => {
+    workerBusy.current = false;
+    lastWorkerResult.current = response;
+
+    if (!response.result) {
+      if (pendingSnapSourceId.current) {
+        setCurrentSnapInfo(null);
+      }
+      return;
+    }
+
+    const { result } = response;
+    const sourceId = response.sourceId;
+    const threshold = snapParams.distanceThreshold;
+
+    setCurrentSnapInfo({ sourceId, targetId: result.targetId, minDistance: result.minDistance });
+
+    if (result.minDistance < threshold * snapParams.sensitivity) {
+      const sourceMesh = meshRegistry.current.get(sourceId);
+      const targetMesh = meshRegistry.current.get(result.targetId);
+      if (sourceMesh && targetMesh) {
+        const srcPt = new THREE.Vector3(...result.closestSourcePoint);
+        const tgtPt = new THREE.Vector3(...result.closestTargetPoint);
+
+        const candidateInfo = {
+          targetId: result.targetId,
+          minDistance: result.minDistance,
+          closestSourcePoint: srcPt,
+          closestTargetPoint: tgtPt,
+          matchedEdgeIndex: result.matchedEdgeIndex,
+        };
+
+        const transform = SNAP_ENGINE.computeSnapTransform(sourceMesh, targetMesh, candidateInfo, sourceId);
+        const contactPoint = tgtPt.clone().add(srcPt).multiplyScalar(0.5);
+        triggerSnapAnimation(sourceId, result.targetId, transform, contactPoint);
+
+        const snapResult: SnapResult = {
+          sourceId,
+          targetId: result.targetId,
+          translation: [transform.translation.x, transform.translation.y, transform.translation.z],
+          rotation: [transform.rotation.x, transform.rotation.y, transform.rotation.z, transform.rotation.w],
+          minDistance: result.minDistance,
+          timestamp: Date.now(),
+        };
+        addSnapResult(snapResult);
+        toggleSnapped(sourceId, result.targetId);
+        onSnap(snapResult, contactPoint);
+        dragState.current = null;
+        pendingSnapSourceId.current = null;
+        setCurrentSnapInfo(null);
+      }
+    }
+  }, [snapParams, triggerSnapAnimation, addSnapResult, toggleSnapped, onSnap, setCurrentSnapInfo]);
 
   useFrame((state, delta) => {
     const fps = 1 / Math.max(0.0001, delta);
@@ -228,47 +279,52 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
       if (mesh) {
         a.progress = Math.min(1, a.progress + delta * 5);
         const t = 1 - Math.pow(1 - a.progress, 3);
-        mesh.position.lerpVectors(mesh.position.clone().set(...mesh.position.toArray()), a.targetPos, t);
+        mesh.position.lerp(a.targetPos, t);
         mesh.quaternion.slerp(a.targetQuat, t);
         mesh.updateMatrixWorld(true);
+        SNAP_ENGINE.markDirty(a.id);
       }
       if (a.progress >= 1) {
         snapAnimState.current = null;
       }
     }
 
+    SNAP_ENGINE.flushDirtyTransforms(meshRegistry.current as Map<string, THREE.Object3D>);
+
     if (dragState.current && snapParams.snapEnabled && !snapAnimState.current) {
       const id = dragState.current.id;
-      const candidate = SNAP_ENGINE.findClosestCandidate(id, Array.from(meshRegistry.current.keys()), snapParams.distanceThreshold);
-      if (candidate) {
-        setCurrentSnapInfo({ sourceId: id, targetId: candidate.targetId, minDistance: candidate.minDistance });
-        if (candidate.minDistance < snapParams.distanceThreshold * snapParams.sensitivity) {
-          const sourceMesh = meshRegistry.current.get(id);
-          const targetMesh = meshRegistry.current.get(candidate.targetId);
-          if (sourceMesh && targetMesh) {
-            const transform = SNAP_ENGINE.computeSnapTransform(sourceMesh, targetMesh, candidate, id);
-            const contactPoint = candidate.closestTargetPoint.clone().add(candidate.closestSourcePoint).multiplyScalar(0.5);
-            triggerSnapAnimation(id, candidate.targetId, transform, contactPoint);
-            const result: SnapResult = {
-              sourceId: id,
-              targetId: candidate.targetId,
-              translation: [transform.translation.x, transform.translation.y, transform.translation.z],
-              rotation: [transform.rotation.x, transform.rotation.y, transform.rotation.z, transform.rotation.w],
-              minDistance: candidate.minDistance,
-              timestamp: Date.now(),
-            };
-            addSnapResult(result);
-            toggleSnapped(id, candidate.targetId);
-            onSnap(result, contactPoint);
-            dragState.current = null;
-            setCurrentSnapInfo(null);
-          }
+      pendingSnapSourceId.current = id;
+
+      const now = performance.now();
+      if (now - lastSnapCheckTime.current >= snapCheckInterval && !workerBusy.current) {
+        lastSnapCheckTime.current = now;
+
+        const nearbyIds = SNAP_ENGINE.getNearbyFragmentIds(id, snapParams.distanceThreshold);
+
+        if (nearbyIds.length === 0) {
+          setCurrentSnapInfo(null);
+        } else {
+          workerBusy.current = true;
+          snapWorkerManager.requestSnapCheck(
+            SNAP_ENGINE,
+            id,
+            nearbyIds,
+            snapParams.distanceThreshold
+          ).then(processWorkerResult);
         }
-      } else {
-        setCurrentSnapInfo(null);
+      } else if (lastWorkerResult.current && lastWorkerResult.current.sourceId === id) {
+        const r = lastWorkerResult.current;
+        if (r.result) {
+          setCurrentSnapInfo({ sourceId: id, targetId: r.result.targetId, minDistance: r.result.minDistance });
+        }
       }
     } else if (!dragState.current) {
-      setCurrentSnapInfo(null);
+      if (pendingSnapSourceId.current) {
+        setCurrentSnapInfo(null);
+        pendingSnapSourceId.current = null;
+      }
+      workerBusy.current = false;
+      lastWorkerResult.current = null;
     }
   });
 
@@ -284,6 +340,7 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
     const onPointerDown = (e: PointerEvent) => {
       updateNDC(e);
       raycaster.setFromCamera(pointerNDC, camera);
+      raycaster.firstHitOnly = true;
       const hits = raycaster.intersectObjects(getFragmentMeshes(), false);
       if (hits.length > 0) {
         const mesh = hits[0].object as THREE.Mesh;
@@ -295,8 +352,6 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
         const group = meshRegistry.current.get(id);
         if (!group) return;
 
-        const planeUp = camera.up.clone();
-        dragPlane.normal.copy(planeUp).negate();
         const camToObj = group.position.clone().sub(camera.position);
         const viewDir = camToObj.clone().normalize();
         dragPlane.normal.copy(viewDir).negate();
@@ -306,6 +361,8 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
           dragOffset.copy(group.position).sub(hitPoint);
         }
         dragState.current = { id, button: e.button };
+        SNAP_ENGINE.setLOD(id, 'approaching');
+        SNAP_ENGINE.markDirty(id);
       }
     };
 
@@ -321,9 +378,11 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
           const newPos = hitPoint.clone().add(dragOffset);
           group.position.copy(newPos);
           group.updateMatrixWorld(true);
+          SNAP_ENGINE.markDirty(id);
         }
       } else {
         raycaster.setFromCamera(pointerNDC, camera);
+        raycaster.firstHitOnly = true;
         const hits = raycaster.intersectObjects(getFragmentMeshes(), false);
         if (hits.length > 0) {
           const id = ((hits[0].object as THREE.Mesh).userData as { fragmentId: string }).fragmentId;
@@ -338,12 +397,18 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
 
     const onPointerUp = (e: PointerEvent) => {
       try { dom.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+      if (dragState.current) {
+        SNAP_ENGINE.setLOD(dragState.current.id, 'idle');
+      }
       dragState.current = null;
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         selectFragment(null);
+        if (dragState.current) {
+          SNAP_ENGINE.setLOD(dragState.current.id, 'idle');
+        }
         dragState.current = null;
       }
     };
@@ -360,7 +425,7 @@ function SceneContent({ onMeshReady, onSnap }: SceneContentProps) {
       dom.removeEventListener('pointercancel', onPointerUp);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [camera, gl, raycaster, pointerNDC, dragPlane, dragOffset, hitPoint, selectFragment, setHovered]);
+  }, [camera, gl, raycaster, pointerNDC, dragPlane, dragOffset, hitPoint, selectFragment, setHovered, getFragmentMeshes]);
 
   const fragStates = Array.from(fragments.values());
 
@@ -451,8 +516,9 @@ export default function ThreeScene({ onMeshReady, onSnap }: ThreeSceneProps) {
   return (
     <Canvas
       shadows
-      dpr={[1, 2]}
+      dpr={[1, 1.5]}
       gl={{ antialias: true, powerPreference: 'high-performance', alpha: false }}
+      performance={{ min: 0.5 }}
     >
       <SceneContent onMeshReady={onMeshReady} onSnap={onSnap} />
     </Canvas>
